@@ -72,8 +72,17 @@ pub async fn record(path: std::path::PathBuf, mut rx: broadcast::Receiver<Arc<Se
         match rx.recv().await {
             Ok(msg) => {
                 // Derived from the rest of the stream: a replay recomputes it,
-                // with whatever version of the engine is running then.
-                if matches!(&*msg, ServerMessage::StrategyUpdate(_) | ServerMessage::RaceTiming(_) | ServerMessage::AiFeed(_)) {
+                // with whatever version of the engine is running then. The
+                // change log is this bridge's own, and its full list is resent
+                // every few seconds: recording it would only bloat the file.
+                if matches!(
+                    &*msg,
+                    ServerMessage::StrategyUpdate(_)
+                        | ServerMessage::RaceTiming(_)
+                        | ServerMessage::AiFeed(_)
+                        | ServerMessage::ChangeLog { .. }
+                        | ServerMessage::ChangeLogEntry { .. }
+                ) {
                     continue;
                 }
                 let Ok(bytes) = rmp_serde::to_vec_named(&*msg) else { continue };
@@ -228,8 +237,10 @@ pub async fn replay(
 
             let msg = ServerMessage::Raw(frame.msg.clone());
             match message_type(&frame.msg) {
-                // Recomputed live by this bridge's own engine.
-                Some("StrategyUpdate") | Some("RaceTiming") | Some("AiFeed") => continue,
+                // Recomputed live by this bridge's own engine; the change log
+                // is the replaying bridge's own.
+                Some("StrategyUpdate") | Some("RaceTiming") | Some("AiFeed") | Some("ChangeLog")
+                | Some("ChangeLogEntry") => continue,
                 Some("ConnectionStatus") => {
                     let _ = connection_status_tx.send(Some(msg.clone()));
                 }
@@ -304,6 +315,23 @@ mod tests {
             field(&r.frames[0].msg, "laps_left").and_then(|v| v.as_f64()),
             Some(f64::INFINITY)
         );
+    }
+
+    /// The change log is resent whole every few seconds: it must not end up
+    /// in a recording, where a replay would mix old entries with new ones.
+    #[tokio::test]
+    async fn the_change_log_is_not_recorded() {
+        let path = std::env::temp_dir().join(format!("pitwall-rec-{}.jsonl", std::process::id()));
+        let (tx, rx) = broadcast::channel(16);
+        let task = tokio::spawn(record(path.clone(), rx));
+        tx.send(Arc::new(ServerMessage::ChangeLog { entries: vec![] })).unwrap();
+        tx.send(Arc::new(ServerMessage::Heartbeat { server_time_ms: 1 })).unwrap();
+        drop(tx);
+        task.await.unwrap();
+        let r = Recording::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let types: Vec<_> = r.frames.iter().map(|f| message_type(&f.msg)).collect();
+        assert_eq!(types, vec![Some("Heartbeat")]);
     }
 
     #[test]
